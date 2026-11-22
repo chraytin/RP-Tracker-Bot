@@ -6480,7 +6480,7 @@ async def reloadpotions_cmd(
 ALLOWED_APPROVE_ROLES = {
     "Stewards",
     "The Hearth",
-    "DM"
+    "Scribe"
 }
 
 APPROVE_REMOVE_ROLES = {
