@@ -4795,6 +4795,7 @@ PAYDAY_STAFF_ROLES = {
     "Stewards": 5,
     "The Hearth": 5,
     "Lorekeeper": 5,
+    "Recordkeeper": 5,
 }
 
 
