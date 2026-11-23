@@ -1016,6 +1016,7 @@ setup_marketplace(
     RARITY_ORDER,
 )
 
+
 # =========================
 # KEEPALIVE WEB SERVER
 # =========================
@@ -5054,13 +5055,15 @@ async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
         return
 
     is_hearth = any(role.name in PAYDAY_ALLOWED_ROLES for role in getattr(ctx.author, "roles", []))
+    is_steward_supreme = any(role.name == "Steward Supreme" for role in getattr(ctx.author, "roles", []))
+    can_manually_award = is_hearth or is_steward_supreme
     target = ctx.author
     idx = 0
     if parts:
         maybe_uid = parse_user_id(parts[0])
         if maybe_uid is not None:
-            if maybe_uid != ctx.author.id and not is_hearth:
-                await ctx.send("❌ Only **The Hearth** may view or modify another player's Critmas ledger.")
+            if maybe_uid != ctx.author.id and not can_manually_award:
+                await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may adjust another player's Critmas ledger.")
                 return
             target = ctx.guild.get_member(maybe_uid)
             if target is None:
@@ -5074,6 +5077,9 @@ async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
             idx = 1
 
     if len(parts) == idx:
+        if target.id != ctx.author.id and not is_hearth:
+            await ctx.send("❌ Only **The Hearth** may view another player's Critmas ledger.")
+            return
         await ctx.send(embed=build_critmas_embed(target))
         return
 
@@ -5102,8 +5108,8 @@ async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
         await ctx.send("❌ Amount cannot be 0.")
         return
     if amount > 0:
-        if not is_hearth:
-            await ctx.send("❌ Only **The Hearth** may manually add Critmas currency.")
+        if not can_manually_award:
+            await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may manually add Critmas currency.")
             return
         critmas_add_currency(ctx.guild.id, target.id, currency, amount)
         await ctx.send(f"✅ Added **{amount}** {'🎃' if currency == 'pumpkin' else '🎄'} to {target.mention}. Reason: **{reason}**")
