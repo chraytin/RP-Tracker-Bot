@@ -46,11 +46,23 @@ NIGHTMARE_QUEST_TREES = 5
 NIGHTMARE_RP_PUMPKINS_PER_HOUR = 1
 NIGHTMARE_RP_PUMPKIN_DAILY_CAP = 5
 
+# Event closeout: no more automatic RP or quest tokens.
+# Existing balances remain available for spending through December 7.
+NIGHTMARE_AUTOMATIC_REWARDS_ENABLED = False
+NIGHTMARE_GRACE_END = datetime(2026, 12, 8, 0, 0, tzinfo=NIGHTMARE_EVENT_TIMEZONE)
+
+
 def nightmare_event_active() -> bool:
     now = datetime.now(NIGHTMARE_EVENT_TIMEZONE)
-    return NIGHTMARE_EVENT_START <= now < NIGHTMARE_EVENT_END
+    return (
+        NIGHTMARE_AUTOMATIC_REWARDS_ENABLED
+        and NIGHTMARE_EVENT_START <= now < NIGHTMARE_EVENT_END
+    )
+
 
 def nightmare_event_date_for_timestamp(ts: float):
+    if not NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
+        return None
     dt = datetime.fromtimestamp(float(ts), NIGHTMARE_EVENT_TIMEZONE)
     if NIGHTMARE_EVENT_START <= dt < NIGHTMARE_EVENT_END:
         return dt.date()
@@ -1475,6 +1487,40 @@ def build_special_embed(
 # =========================
 # NIGHTMARE BEFORE CRITMAS HELPERS
 # =========================
+CRITMAS_EXPIRATION_APPLIED = False
+
+
+def critmas_grace_open() -> bool:
+    """Existing tokens may be spent until December 8, 2026, 12:00 AM Central."""
+    return datetime.now(NIGHTMARE_EVENT_TIMEZONE) < NIGHTMARE_GRACE_END
+
+
+def critmas_expire_unspent_if_due():
+    """Clear CURRENT tokens once the grace period ends; preserve lifetime totals.
+
+    This is safe across restarts. It makes no changes before the deadline.
+    """
+    global CRITMAS_EXPIRATION_APPLIED
+    if CRITMAS_EXPIRATION_APPLIED or critmas_grace_open():
+        return
+
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE critmas_currency
+                SET pumpkins_current=0, trees_current=0
+                WHERE pumpkins_current <> 0 OR trees_current <> 0
+            """)
+            accounts_expired = cur.rowcount
+
+    CRITMAS_EXPIRATION_APPLIED = True
+    print(
+        f"Critmas grace period ended; cleared current tokens for "
+        f"{accounts_expired} account(s), lifetime totals preserved.",
+        flush=True,
+    )
+
+
 def critmas_get(guild_id: int, user_id: int) -> Tuple[int, int, int, int]:
     with db() as conn:
         with conn.cursor() as cur:
@@ -1533,6 +1579,8 @@ def critmas_spend_currency(guild_id: int, user_id: int, currency: str, amount: i
 def record_critmas_threshold_crossings(cur, guild_id: int, message_id: int,
                                         user_id: int, old_seconds: float,
                                         interval_start: float, interval_end: float):
+    if not NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
+        return
     if interval_end <= interval_start:
         return
     new_seconds = old_seconds + (interval_end - interval_start)
@@ -1607,7 +1655,12 @@ def build_critmas_embed(member: discord.Member) -> discord.Embed:
     embed = discord.Embed(title=f"🎃🎄 {member.display_name}'s Critmas Ledger", color=theme_color())
     embed.add_field(name="Current", value=f"🎃 **{pc}**\n🎄 **{tc}**\nCombined: **{pc+tc}/100**", inline=False)
     embed.add_field(name="Lifetime Earned", value=f"🎃 **{pl}**\n🎄 **{tl}**", inline=False)
-    return apply_theme(embed, footer_text_override="Nightmare Before Critmas • November 1–30")
+    footer = (
+        "Critmas ended • Spend remaining tokens by Dec 7, 11:59 PM Central"
+        if critmas_grace_open()
+        else "Critmas closed • Unspent tokens expired • Lifetime totals retained"
+    )
+    return apply_theme(embed, footer_text_override=footer)
 
 
 # =========================
@@ -2590,6 +2643,8 @@ def tick_running_sessions():
 async def ticker_loop():
     while True:
         try:
+            # Automatically expire unused event currency at the grace deadline.
+            critmas_expire_unspent_if_due()
             tick_running_sessions()
 
             with db() as conn:
@@ -3833,9 +3888,14 @@ async def end_session_and_post_rewards(
             secs
         )
 
-        awarded_pumpkins, blocked_pumpkins = critmas_finalize_rp_pumpkins(
-            guild_id, message_id, uid
-        )
+        # The event has ended. Do not award tokens from newly ended RPs,
+        # including thresholds recorded before the cutoff but not paid out.
+        if NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
+            awarded_pumpkins, blocked_pumpkins = critmas_finalize_rp_pumpkins(
+                guild_id, message_id, uid
+            )
+        else:
+            awarded_pumpkins, blocked_pumpkins = 0, 0
         pumpkin_suffix = ""
         if awarded_pumpkins > 0:
             pumpkin_suffix += f", **{awarded_pumpkins}** 🎃"
@@ -5048,6 +5108,10 @@ async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
     if ctx.guild is None:
         await ctx.send("❌ This command can only be used in a server.")
         return
+
+    # Keep balances during the grace period; expire them only afterward.
+    critmas_expire_unspent_if_due()
+
     try:
         parts = shlex.split(args.replace("“", '"').replace("”", '"').replace("’", "'"))
     except Exception:
@@ -5106,6 +5170,13 @@ async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
         return
     if amount == 0:
         await ctx.send("❌ Amount cannot be 0.")
+        return
+    if not critmas_grace_open():
+        await ctx.send(
+            "❌ The Critmas spending period ended on December 7 at "
+            "11:59 PM Central. Unspent 🎃 and 🎄 have expired. "
+            "You may still use `!critmas` to view your lifetime totals."
+        )
         return
     if amount > 0:
         if not can_manually_award:
@@ -6888,6 +6959,7 @@ async def on_command_error(
 # =========================
 @bot.event
 async def on_ready():
+    critmas_expire_unspent_if_due()
     with db() as conn:
         with conn.cursor() as cur:
 
