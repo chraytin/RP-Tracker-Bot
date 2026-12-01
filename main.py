@@ -1,12 +1,13 @@
 import os
 import time
 import asyncio
+import calendar
 import traceback
 import random
 import csv
 import shlex
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional, List, Tuple, Dict
 
@@ -803,8 +804,235 @@ def ensure_schema():
                 )
             """)
 
+            # Knight retrain tokens are independent of Keys and Critmas currency.
+            # Enrollment tokens are granted only once per user per guild;
+            # six-month awards require an active, uninterrupted Knight tenure.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS knight_token_accounts (
+                    guild_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    current_tokens INT NOT NULL DEFAULT 0,
+                    lifetime_tokens INT NOT NULL DEFAULT 0,
+                    signup_awarded BOOLEAN NOT NULL DEFAULT FALSE,
+                    role_active BOOLEAN NOT NULL DEFAULT FALSE,
+                    role_since TIMESTAMPTZ,
+                    awarded_cycles INT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id)
+                )
+            """)
+
+
 
 ensure_schema()
+
+
+# =========================
+# KNIGHT — 200 KEY RETRAIN TOKEN
+# Stored independently of standard Keys and Critmas currency.
+# =========================
+KNIGHT_ROLE_NAME = "Knight"
+KNIGHT_TOKEN_EMOJI = "<:100tier:1530042149108977765>"
+KNIGHT_AWARD_MONTHS = 6
+
+
+def knight_has_role(member: discord.Member) -> bool:
+    return any(role.name == KNIGHT_ROLE_NAME for role in member.roles)
+
+
+def knight_add_months(date: datetime, months: int) -> datetime:
+    """Add calendar months, clamping end-of-month dates safely."""
+    month_index = date.year * 12 + date.month - 1 + months
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    day = min(date.day, calendar.monthrange(year, month)[1])
+    return date.replace(year=year, month=month, day=day)
+
+
+def knight_reconcile_role(guild_id: int, user_id: int, has_knight_role: bool) -> int:
+    """Record role changes and award due tokens, without double-awarding.
+
+    First time Knight is observed: one sign-up token.
+    Each completed, continuous six-calendar-month period: one extra token.
+    Rejoining Knight resets the tenure clock but does NOT give a new sign-up gift.
+    Tokens remain in the wallet if the role is removed.
+    """
+    now = datetime.now(timezone.utc)
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO knight_token_accounts (guild_id, user_id)
+                VALUES (%s, %s)
+                ON CONFLICT (guild_id, user_id) DO NOTHING
+            """, (guild_id, user_id))
+            cur.execute("""
+                SELECT signup_awarded, role_active, role_since, awarded_cycles
+                FROM knight_token_accounts
+                WHERE guild_id=%s AND user_id=%s
+                FOR UPDATE
+            """, (guild_id, user_id))
+            signup_awarded, role_active, role_since, cycles = cur.fetchone()
+            cycles = int(cycles or 0)
+
+            if not has_knight_role:
+                if role_active:
+                    cur.execute("""
+                        UPDATE knight_token_accounts
+                        SET role_active=FALSE, role_since=NULL, awarded_cycles=0
+                        WHERE guild_id=%s AND user_id=%s
+                    """, (guild_id, user_id))
+                return 0
+
+            tokens_to_award = 0
+            if not role_active:
+                role_since = now
+                cycles = 0
+                if not signup_awarded:
+                    tokens_to_award = 1
+                    signup_awarded = True
+            elif role_since is None:
+                # Defensive repair for an incomplete role record.
+                role_since = now
+                cycles = 0
+
+            # Calendar-month milestones are based on the start of THIS tenure,
+            # not on the previous reward date (avoids month-end date drift).
+            while knight_add_months(
+                role_since, KNIGHT_AWARD_MONTHS * (cycles + 1)
+            ) <= now:
+                cycles += 1
+                tokens_to_award += 1
+
+            cur.execute("""
+                UPDATE knight_token_accounts SET
+                    current_tokens=current_tokens+%s,
+                    lifetime_tokens=lifetime_tokens+%s,
+                    signup_awarded=%s,
+                    role_active=TRUE,
+                    role_since=%s,
+                    awarded_cycles=%s
+                WHERE guild_id=%s AND user_id=%s
+            """, (
+                tokens_to_award, tokens_to_award, signup_awarded,
+                role_since, cycles, guild_id, user_id,
+            ))
+
+    if tokens_to_award:
+        print(
+            f"Knight token auto-award: guild={guild_id}, "
+            f"user={user_id}, tokens={tokens_to_award}",
+            flush=True,
+        )
+    return tokens_to_award
+
+
+def knight_get_tokens(guild_id: int, user_id: int):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT current_tokens, lifetime_tokens,
+                       role_active, role_since, awarded_cycles
+                FROM knight_token_accounts
+                WHERE guild_id=%s AND user_id=%s
+            """, (guild_id, user_id))
+            row = cur.fetchone()
+    if row is None:
+        return (0, 0, False, None, 0)
+    return (int(row[0]), int(row[1]), bool(row[2]), row[3], int(row[4] or 0))
+
+
+def knight_adjust_tokens(guild_id: int, user_id: int, delta: int) -> bool:
+    """Manual awards add to lifetime; deductions never make balance negative."""
+    if delta == 0:
+        return False
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO knight_token_accounts (guild_id, user_id)
+                VALUES (%s, %s)
+                ON CONFLICT (guild_id, user_id) DO NOTHING
+            """, (guild_id, user_id))
+            if delta > 0:
+                cur.execute("""
+                    UPDATE knight_token_accounts
+                    SET current_tokens=current_tokens+%s,
+                        lifetime_tokens=lifetime_tokens+%s
+                    WHERE guild_id=%s AND user_id=%s
+                """, (delta, delta, guild_id, user_id))
+            else:
+                cur.execute("""
+                    UPDATE knight_token_accounts
+                    SET current_tokens=current_tokens-%s
+                    WHERE guild_id=%s AND user_id=%s
+                      AND current_tokens >= %s
+                """, (-delta, guild_id, user_id, -delta))
+            return cur.rowcount == 1
+
+
+def knight_owners(guild_id: int) -> List[Tuple[int, int]]:
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT user_id, current_tokens
+                FROM knight_token_accounts
+                WHERE guild_id=%s AND current_tokens > 0
+                ORDER BY current_tokens DESC, user_id ASC
+            """, (guild_id,))
+            return [(int(uid), int(amount)) for uid, amount in cur.fetchall()]
+
+
+async def knight_sync_guild(guild: discord.Guild):
+    """Reconcile ALL guild members; works across bot restarts and missed events."""
+    actual_knights = set()
+    async for member in guild.fetch_members(limit=None):
+        if member.bot:
+            continue
+        if knight_has_role(member):
+            actual_knights.add(member.id)
+            knight_reconcile_role(guild.id, member.id, True)
+
+    # Only deactivate old role tenures AFTER a successful complete member scan.
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT user_id FROM knight_token_accounts
+                WHERE guild_id=%s AND role_active=TRUE
+            """, (guild.id,))
+            recorded_knights = [int(row[0]) for row in cur.fetchall()]
+
+    for uid in recorded_knights:
+        if uid not in actual_knights:
+            knight_reconcile_role(guild.id, uid, False)
+
+
+async def knight_award_loop():
+    """Scan once on startup, then hourly for new roles and due milestones."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        for guild in bot.guilds:
+            try:
+                await knight_sync_guild(guild)
+            except Exception:
+                print(
+                    f"Knight token sync failed for guild={guild.id}",
+                    flush=True,
+                )
+                traceback.print_exc()
+        await asyncio.sleep(3600)
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    """Grant Knight enrollment immediately when the role is assigned."""
+    before_knight = knight_has_role(before)
+    after_knight = knight_has_role(after)
+    if before_knight != after_knight and not after.bot:
+        knight_reconcile_role(after.guild.id, after.id, after_knight)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    """Stop the six-month timer when someone leaves; keep their tokens."""
+    knight_reconcile_role(member.guild.id, member.id, False)
 
 
 # =========================
@@ -5101,6 +5329,178 @@ def parse_user_id(
 
 
 # =========================
+# KNIGHT RETRAIN TOKENS: !knight
+# Everyone can view their own owned tokens, including non-Knight traders.
+# Hearth / Steward Supreme: !knight token +1 @user, -1 @user, !knight track
+# =========================
+@bot.command(name="knight")
+async def knight_cmd(ctx: commands.Context, *, args: str = ""):
+    if ctx.guild is None:
+        await ctx.send("❌ This command can only be used in a server.")
+        return
+
+    author_roles = {role.name for role in ctx.author.roles}
+    is_staff = bool(author_roles & {"The Hearth", "Steward Supreme"})
+
+    try:
+        parts = shlex.split(
+            args.replace("“", '"').replace("”", '"').replace("’", "'")
+        )
+    except ValueError:
+        await ctx.send("❌ Could not parse your command. Check your quotes.")
+        return
+
+    # Personal wallet, open to Knights AND players who purchased tokens.
+    if not parts:
+        knight_reconcile_role(
+            ctx.guild.id, ctx.author.id, knight_has_role(ctx.author)
+        )
+        current, lifetime, role_active, role_since, cycles = knight_get_tokens(
+            ctx.guild.id, ctx.author.id
+        )
+        embed = discord.Embed(
+            title="Knight — 200 Key Retrain Tokens",
+            description=(
+                f"{ctx.author.display_name}\n"
+                "Each token permits a **200 Key Retrain**.\n"
+                "**Minimum trade value:** 100 🗝️ or 100,000 gp.\n"
+                "Tokens may be traded to other players."
+            ),
+            color=theme_color(),
+        )
+        embed.add_field(
+            name="Tokens Owned",
+            value=f"{KNIGHT_TOKEN_EMOJI} **{current}**",
+            inline=True,
+        )
+        embed.add_field(name="Lifetime Received", value=str(lifetime), inline=True)
+        if role_active and role_since is not None:
+            next_award = knight_add_months(
+                role_since, KNIGHT_AWARD_MONTHS * (cycles + 1)
+            )
+            embed.add_field(
+                name="Next Knight Award",
+                value=f"{discord.utils.format_dt(next_award, style='D')} — +1 {KNIGHT_TOKEN_EMOJI}",
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="Knight Tenure",
+                value="No active Knight role. Owned or traded tokens remain yours.",
+                inline=False,
+            )
+        await ctx.send(embed=apply_theme(embed), allowed_mentions=discord.AllowedMentions.none())
+        return
+
+    if parts[0].lower() == "track":
+        if not is_staff:
+            await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may use `!knight track`.")
+            return
+        if len(parts) != 1:
+            await ctx.send("❌ Usage: `!knight track`")
+            return
+        # Reconcile new Knight roles and overdue milestones before reporting.
+        try:
+            await knight_sync_guild(ctx.guild)
+        except Exception:
+            print("Knight tracking sync unavailable; showing recorded ledger.", flush=True)
+            traceback.print_exc()
+        owners = knight_owners(ctx.guild.id)
+        if not owners:
+            await ctx.send("📜 No players currently own Knight retrain tokens.")
+            return
+        lines = []
+        for uid, count in owners:
+            member = ctx.guild.get_member(uid)
+            if member is None:
+                try:
+                    member = await ctx.guild.fetch_member(uid)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    member = None
+            if member is None:
+                display = f"Former member (ID: {uid})"
+            else:
+                safe_name = discord.utils.escape_markdown(
+                    discord.utils.escape_mentions(member.display_name)
+                )
+                display = f"{safe_name} (ID: {uid})"
+            lines.append(f"{display} — **{count}** {KNIGHT_TOKEN_EMOJI}")
+        header = (
+            f"📜 **Knight Retrain Token Owners** — "
+            f"{len(owners)} holders / {sum(c for _, c in owners)} tokens"
+        )
+        for chunk in split_discord_lines(header, lines, limit=1800):
+            await ctx.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+        return
+
+    if parts[0].lower() == "token":
+        if not is_staff:
+            await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may adjust Knight tokens.")
+            return
+        if len(parts) != 3:
+            await ctx.send(
+                "❌ Usage: `!knight token +1 @player` or `!knight token -1 @player`"
+            )
+            return
+        # Accept both 'token +1 @user' and 'token @user +1'.
+        try:
+            delta = int(parts[1])
+            target_id = parse_user_id(parts[2])
+        except ValueError:
+            delta = 0
+            target_id = None
+        if target_id is None:
+            try:
+                delta = int(parts[2])
+                target_id = parse_user_id(parts[1])
+            except ValueError:
+                delta = 0
+                target_id = None
+        if delta == 0 or target_id is None:
+            await ctx.send(
+                "❌ Provide a nonzero signed number and a member mention/ID. "
+                "Example: `!knight token +1 @player`"
+            )
+            return
+
+        target = ctx.guild.get_member(target_id)
+        if target is None:
+            try:
+                target = await ctx.guild.fetch_member(target_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                target = None
+        if target is None or target.bot:
+            await ctx.send("❌ Could not find that player in this server.")
+            return
+        knight_reconcile_role(ctx.guild.id, target.id, knight_has_role(target))
+        success = knight_adjust_tokens(ctx.guild.id, target.id, delta)
+        if not success:
+            await ctx.send(
+                "❌ That player does not have enough Knight tokens to deduct "
+                "the requested amount. No tokens were changed."
+            )
+            return
+        current, _, _, _, _ = knight_get_tokens(ctx.guild.id, target.id)
+        print(
+            f"Knight manual adjustment: staff={ctx.author.id} "
+            f"target={target.id} guild={ctx.guild.id} delta={delta:+d}",
+            flush=True,
+        )
+        await ctx.send(
+            f"✅ Knight token adjustment: **{delta:+d}** {KNIGHT_TOKEN_EMOJI} "
+            f"for **{discord.utils.escape_markdown(target.display_name)}**. "
+            f"New balance: **{current}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+
+    await ctx.send(
+        "❌ Usage: `!knight` (wallet), `!knight track` (staff), "
+        "or `!knight token +1 @player` / `!knight token -1 @player` (staff)."
+    )
+
+
+# =========================
 # CRITMAS LEDGER: !critmas
 # =========================
 @bot.command(name="critmas")
@@ -7025,6 +7425,10 @@ async def main():
 
     asyncio.create_task(
         ticker_loop()
+    )
+
+    asyncio.create_task(
+        knight_award_loop()
     )
 
     await bot.start(
