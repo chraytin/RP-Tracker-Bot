@@ -1020,21 +1020,6 @@ async def knight_award_loop():
         await asyncio.sleep(3600)
 
 
-@bot.event
-async def on_member_update(before: discord.Member, after: discord.Member):
-    """Grant Knight enrollment immediately when the role is assigned."""
-    before_knight = knight_has_role(before)
-    after_knight = knight_has_role(after)
-    if before_knight != after_knight and not after.bot:
-        knight_reconcile_role(after.guild.id, after.id, after_knight)
-
-
-@bot.event
-async def on_member_remove(member: discord.Member):
-    """Stop the six-month timer when someone leaves; keep their tokens."""
-    knight_reconcile_role(member.guild.id, member.id, False)
-
-
 # =========================
 # RP REWARD RULES
 # =========================
@@ -1255,6 +1240,21 @@ setup_marketplace(
     apply_theme,
     RARITY_ORDER,
 )
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    """Grant Knight enrollment immediately when the role is assigned."""
+    before_knight = knight_has_role(before)
+    after_knight = knight_has_role(after)
+    if before_knight != after_knight and not after.bot:
+        knight_reconcile_role(after.guild.id, after.id, after_knight)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    """Stop the six-month timer when someone leaves; keep their tokens."""
+    knight_reconcile_role(member.guild.id, member.id, False)
 
 
 # =========================
