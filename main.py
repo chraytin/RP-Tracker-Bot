@@ -39,37 +39,6 @@ SPECIALIST_QUEST_COINS_MAX = 8
 SPECIALIST_QUEST_GP_MIN = 1000
 SPECIALIST_QUEST_GP_MAX = 2000
 
-# Nightmare Before Critmas — November 1-30, 2026 (Central Time)
-NIGHTMARE_EVENT_TIMEZONE = ZoneInfo("America/Chicago")
-NIGHTMARE_EVENT_START = datetime(2026, 11, 1, 0, 0, tzinfo=NIGHTMARE_EVENT_TIMEZONE)
-NIGHTMARE_EVENT_END = datetime(2026, 12, 1, 0, 0, tzinfo=NIGHTMARE_EVENT_TIMEZONE)
-NIGHTMARE_QUEST_TREES = 5
-NIGHTMARE_RP_PUMPKINS_PER_HOUR = 1
-NIGHTMARE_RP_PUMPKIN_DAILY_CAP = 5
-
-# Event closeout: no more automatic RP or quest tokens.
-# Existing balances remain available for spending through December 7.
-NIGHTMARE_AUTOMATIC_REWARDS_ENABLED = False
-NIGHTMARE_GRACE_END = datetime(2026, 12, 8, 0, 0, tzinfo=NIGHTMARE_EVENT_TIMEZONE)
-
-
-def nightmare_event_active() -> bool:
-    now = datetime.now(NIGHTMARE_EVENT_TIMEZONE)
-    return (
-        NIGHTMARE_AUTOMATIC_REWARDS_ENABLED
-        and NIGHTMARE_EVENT_START <= now < NIGHTMARE_EVENT_END
-    )
-
-
-def nightmare_event_date_for_timestamp(ts: float):
-    if not NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
-        return None
-    dt = datetime.fromtimestamp(float(ts), NIGHTMARE_EVENT_TIMEZONE)
-    if NIGHTMARE_EVENT_START <= dt < NIGHTMARE_EVENT_END:
-        return dt.date()
-    return None
-
-
 def db():
     database_url = os.getenv("DATABASE_URL")
 
@@ -629,39 +598,6 @@ def ensure_schema():
                 )
             """)
 
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS critmas_currency (
-                    guild_id BIGINT,
-                    user_id BIGINT,
-                    pumpkins_current INT DEFAULT 0,
-                    pumpkins_lifetime INT DEFAULT 0,
-                    trees_current INT DEFAULT 0,
-                    trees_lifetime INT DEFAULT 0,
-                    PRIMARY KEY (guild_id, user_id)
-                )
-            """)
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS critmas_rp_daily (
-                    guild_id BIGINT,
-                    user_id BIGINT,
-                    event_date DATE,
-                    pumpkins_awarded INT DEFAULT 0,
-                    PRIMARY KEY (guild_id, user_id, event_date)
-                )
-            """)
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS critmas_rp_session_daily (
-                    guild_id BIGINT,
-                    message_id BIGINT,
-                    user_id BIGINT,
-                    event_date DATE,
-                    pumpkins_earned INT DEFAULT 0,
-                    PRIMARY KEY (message_id, user_id, event_date)
-                )
-            """)
-
             cur.execute(
                 "ALTER TABLE sessions "
                 "ADD COLUMN IF NOT EXISTS guild_id BIGINT"
@@ -804,7 +740,7 @@ def ensure_schema():
                 )
             """)
 
-            # Knight retrain tokens are independent of Keys and Critmas currency.
+            # Knight retrain tokens are independent of standard Keys.
             # Enrollment tokens are granted only once per user per guild;
             # six-month awards require an active, uninterrupted Knight tenure.
             cur.execute("""
@@ -828,7 +764,7 @@ ensure_schema()
 
 # =========================
 # KNIGHT — 200 KEY RETRAIN TOKEN
-# Stored independently of standard Keys and Critmas currency.
+# Stored independently of standard Keys.
 # =========================
 KNIGHT_ROLE_NAME = "Knight"
 KNIGHT_TOKEN_EMOJI = "<:100tier:1530042149108977765>"
@@ -1713,185 +1649,6 @@ def build_special_embed(
 
 
 # =========================
-# NIGHTMARE BEFORE CRITMAS HELPERS
-# =========================
-CRITMAS_EXPIRATION_APPLIED = False
-
-
-def critmas_grace_open() -> bool:
-    """Existing tokens may be spent until December 8, 2026, 12:00 AM Central."""
-    return datetime.now(NIGHTMARE_EVENT_TIMEZONE) < NIGHTMARE_GRACE_END
-
-
-def critmas_expire_unspent_if_due():
-    """Clear CURRENT tokens once the grace period ends; preserve lifetime totals.
-
-    This is safe across restarts. It makes no changes before the deadline.
-    """
-    global CRITMAS_EXPIRATION_APPLIED
-    if CRITMAS_EXPIRATION_APPLIED or critmas_grace_open():
-        return
-
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE critmas_currency
-                SET pumpkins_current=0, trees_current=0
-                WHERE pumpkins_current <> 0 OR trees_current <> 0
-            """)
-            accounts_expired = cur.rowcount
-
-    CRITMAS_EXPIRATION_APPLIED = True
-    print(
-        f"Critmas grace period ended; cleared current tokens for "
-        f"{accounts_expired} account(s), lifetime totals preserved.",
-        flush=True,
-    )
-
-
-def critmas_get(guild_id: int, user_id: int) -> Tuple[int, int, int, int]:
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT pumpkins_current, pumpkins_lifetime,
-                       trees_current, trees_lifetime
-                FROM critmas_currency
-                WHERE guild_id=%s AND user_id=%s
-            """, (guild_id, user_id))
-            row = cur.fetchone()
-    if not row:
-        return 0, 0, 0, 0
-    return tuple(int(v or 0) for v in row)
-
-
-def critmas_add_currency(guild_id: int, user_id: int, currency: str, amount: int):
-    amount = int(amount)
-    if amount <= 0:
-        return
-    pumpkin = amount if currency == "pumpkin" else 0
-    tree = amount if currency == "tree" else 0
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO critmas_currency
-                    (guild_id, user_id, pumpkins_current, pumpkins_lifetime,
-                     trees_current, trees_lifetime)
-                VALUES (%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (guild_id,user_id) DO UPDATE SET
-                    pumpkins_current=critmas_currency.pumpkins_current+EXCLUDED.pumpkins_current,
-                    pumpkins_lifetime=critmas_currency.pumpkins_lifetime+EXCLUDED.pumpkins_lifetime,
-                    trees_current=critmas_currency.trees_current+EXCLUDED.trees_current,
-                    trees_lifetime=critmas_currency.trees_lifetime+EXCLUDED.trees_lifetime
-            """, (guild_id,user_id,pumpkin,pumpkin,tree,tree))
-
-
-def critmas_spend_currency(guild_id: int, user_id: int, currency: str, amount: int) -> bool:
-    amount = abs(int(amount))
-    column = "pumpkins_current" if currency == "pumpkin" else "trees_current"
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO critmas_currency
-                    (guild_id,user_id,pumpkins_current,pumpkins_lifetime,trees_current,trees_lifetime)
-                VALUES (%s,%s,0,0,0,0)
-                ON CONFLICT (guild_id,user_id) DO NOTHING
-            """, (guild_id,user_id))
-            cur.execute(
-                f"UPDATE critmas_currency SET {column}={column}-%s "
-                f"WHERE guild_id=%s AND user_id=%s AND {column}>=%s",
-                (amount,guild_id,user_id,amount),
-            )
-            return cur.rowcount == 1
-
-
-def record_critmas_threshold_crossings(cur, guild_id: int, message_id: int,
-                                        user_id: int, old_seconds: float,
-                                        interval_start: float, interval_end: float):
-    if not NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
-        return
-    if interval_end <= interval_start:
-        return
-    new_seconds = old_seconds + (interval_end - interval_start)
-    before = reward_hours(old_seconds)
-    after = reward_hours(new_seconds)
-    for reward_number in range(before + 1, after + 1):
-        threshold = 2700.0 + ((reward_number - 1) * 3600.0)
-        crossing_ts = interval_start + max(0.0, threshold - old_seconds)
-        event_date = nightmare_event_date_for_timestamp(crossing_ts)
-        if event_date is None:
-            continue
-        cur.execute("""
-            INSERT INTO critmas_rp_session_daily
-                (guild_id,message_id,user_id,event_date,pumpkins_earned)
-            VALUES (%s,%s,%s,%s,%s)
-            ON CONFLICT (message_id,user_id,event_date) DO UPDATE SET
-                pumpkins_earned=critmas_rp_session_daily.pumpkins_earned+EXCLUDED.pumpkins_earned
-        """, (guild_id,message_id,user_id,event_date,NIGHTMARE_RP_PUMPKINS_PER_HOUR))
-
-
-def critmas_finalize_rp_pumpkins(guild_id: int, message_id: int, user_id: int) -> Tuple[int, int]:
-    awarded = 0
-    blocked = 0
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT event_date,pumpkins_earned
-                FROM critmas_rp_session_daily
-                WHERE guild_id=%s AND message_id=%s AND user_id=%s
-                ORDER BY event_date
-            """, (guild_id,message_id,user_id))
-            buckets = cur.fetchall()
-            for event_date, earned in buckets:
-                earned = int(earned or 0)
-                cur.execute("""
-                    INSERT INTO critmas_rp_daily (guild_id,user_id,event_date,pumpkins_awarded)
-                    VALUES (%s,%s,%s,0)
-                    ON CONFLICT (guild_id,user_id,event_date) DO NOTHING
-                """, (guild_id,user_id,event_date))
-                cur.execute("""
-                    SELECT pumpkins_awarded FROM critmas_rp_daily
-                    WHERE guild_id=%s AND user_id=%s AND event_date=%s
-                    FOR UPDATE
-                """, (guild_id,user_id,event_date))
-                used = int(cur.fetchone()[0] or 0)
-                actual = min(earned, max(0, NIGHTMARE_RP_PUMPKIN_DAILY_CAP-used))
-                blocked += earned-actual
-                if actual:
-                    cur.execute("""
-                        UPDATE critmas_rp_daily SET pumpkins_awarded=pumpkins_awarded+%s
-                        WHERE guild_id=%s AND user_id=%s AND event_date=%s
-                    """, (actual,guild_id,user_id,event_date))
-                    awarded += actual
-            if awarded:
-                cur.execute("""
-                    INSERT INTO critmas_currency
-                        (guild_id,user_id,pumpkins_current,pumpkins_lifetime,trees_current,trees_lifetime)
-                    VALUES (%s,%s,%s,%s,0,0)
-                    ON CONFLICT (guild_id,user_id) DO UPDATE SET
-                        pumpkins_current=critmas_currency.pumpkins_current+EXCLUDED.pumpkins_current,
-                        pumpkins_lifetime=critmas_currency.pumpkins_lifetime+EXCLUDED.pumpkins_lifetime
-                """, (guild_id,user_id,awarded,awarded))
-            cur.execute("""
-                DELETE FROM critmas_rp_session_daily
-                WHERE guild_id=%s AND message_id=%s AND user_id=%s
-            """, (guild_id,message_id,user_id))
-    return awarded, blocked
-
-
-def build_critmas_embed(member: discord.Member) -> discord.Embed:
-    pc, pl, tc, tl = critmas_get(member.guild.id, member.id)
-    embed = discord.Embed(title=f"🎃🎄 {member.display_name}'s Critmas Ledger", color=theme_color())
-    embed.add_field(name="Current", value=f"🎃 **{pc}**\n🎄 **{tc}**\nCombined: **{pc+tc}/100**", inline=False)
-    embed.add_field(name="Lifetime Earned", value=f"🎃 **{pl}**\n🎄 **{tl}**", inline=False)
-    footer = (
-        "Critmas ended • Spend remaining tokens by Dec 7, 11:59 PM Central"
-        if critmas_grace_open()
-        else "Critmas closed • Unspent tokens expired • Lifetime totals retained"
-    )
-    return apply_theme(embed, footer_text_override=footer)
-
-
-# =========================
 # SESSION EVENT HELPERS
 # =========================
 def log_session_event(
@@ -2460,12 +2217,6 @@ def build_embed(
         "Double DIP: 6🪙/hr"
     )
 
-    if nightmare_event_active():
-        reward_rule += (
-            "\n\n🎃 **Nightmare Before Critmas:** "
-            "Earn **1 🎃 per rewarded RP hour**, up to **5 🎃 per Central day**."
-        )
-
     if DOUBLE_RP_EVENT_ACTIVE:
         reward_rule += (
             "\n\n🎉 **Vamp's B'Day Bash Active:** "
@@ -2824,30 +2575,7 @@ def tick_running_sessions():
                         ),
                     )
 
-                    old_secs = float(
-                        secs
-                        or 0
-                    )
-
-                    # Record each newly crossed RP reward threshold against
-                    # the Central calendar date on which it was crossed.
-                    cur.execute(
-                        "SELECT guild_id FROM sessions WHERE message_id=%s",
-                        (mid,),
-                    )
-                    guild_row = cur.fetchone()
-                    if guild_row and guild_row[0] is not None:
-                        record_critmas_threshold_crossings(
-                            cur,
-                            int(guild_row[0]),
-                            mid,
-                            int(uid),
-                            old_secs,
-                            float(last_tick),
-                            now,
-                        )
-
-                    new_secs = old_secs + delta
+                    new_secs = float(secs or 0) + delta
 
                     cur.execute("""
                         UPDATE participants
@@ -2871,8 +2599,6 @@ def tick_running_sessions():
 async def ticker_loop():
     while True:
         try:
-            # Automatically expire unused event currency at the grace deadline.
-            critmas_expire_unspent_if_due()
             tick_running_sessions()
 
             with db() as conn:
@@ -3569,18 +3295,6 @@ class RPView(
                         last_tick
                     ) >= 0
                 ):
-                    old_secs = secs
-                    cur.execute(
-                        "SELECT guild_id FROM sessions WHERE message_id=%s",
-                        (self.message_id,),
-                    )
-                    guild_row = cur.fetchone()
-                    if guild_row and guild_row[0] is not None:
-                        record_critmas_threshold_crossings(
-                            cur, int(guild_row[0]), self.message_id,
-                            interaction.user.id, old_secs,
-                            float(last_tick), now,
-                        )
                     secs += max(0.0, now - float(last_tick))
 
                 cur.execute("""
@@ -4116,20 +3830,6 @@ async def end_session_and_post_rewards(
             secs
         )
 
-        # The event has ended. Do not award tokens from newly ended RPs,
-        # including thresholds recorded before the cutoff but not paid out.
-        if NIGHTMARE_AUTOMATIC_REWARDS_ENABLED:
-            awarded_pumpkins, blocked_pumpkins = critmas_finalize_rp_pumpkins(
-                guild_id, message_id, uid
-            )
-        else:
-            awarded_pumpkins, blocked_pumpkins = 0, 0
-        pumpkin_suffix = ""
-        if awarded_pumpkins > 0:
-            pumpkin_suffix += f", **{awarded_pumpkins}** 🎃"
-        if blocked_pumpkins > 0:
-            pumpkin_suffix += f" *(+{blocked_pumpkins} 🎃 blocked by 5/day cap)*"
-
         if specialist:
 
             coin_rate = {
@@ -4198,7 +3898,6 @@ async def end_session_and_post_rewards(
                 f"**{hrs}h** — "
                 f"**{coins}** 🪙, "
                 f"**{gp}** gp"
-                f"{pumpkin_suffix}"
                 f"{specialist_tag_text}"
             )
 
@@ -4256,8 +3955,7 @@ async def end_session_and_post_rewards(
                     f"**{hrs}h** — "
                     f"**{keys}** 🗝️, "
                     f"**{gp}** gp"
-                    f"{pumpkin_suffix}"
-                    f"{dip_txt}"
+                        f"{dip_txt}"
                 )
 
             else:
@@ -4281,8 +3979,7 @@ async def end_session_and_post_rewards(
                     f"**{hrs}h** — "
                     f"**{xp}** xp, "
                     f"**{gp}** gp"
-                    f"{pumpkin_suffix}"
-                    f"{dip_txt}"
+                        f"{dip_txt}"
                 )
 
         if hrs > 0:
@@ -5501,101 +5198,6 @@ async def knight_cmd(ctx: commands.Context, *, args: str = ""):
 
 
 # =========================
-# CRITMAS LEDGER: !critmas
-# =========================
-@bot.command(name="critmas")
-async def critmas_cmd(ctx: commands.Context, *, args: str = ""):
-    if ctx.guild is None:
-        await ctx.send("❌ This command can only be used in a server.")
-        return
-
-    # Keep balances during the grace period; expire them only afterward.
-    critmas_expire_unspent_if_due()
-
-    try:
-        parts = shlex.split(args.replace("“", '"').replace("”", '"').replace("’", "'"))
-    except Exception:
-        await ctx.send("❌ Could not parse the command. Check your quotes.")
-        return
-
-    is_hearth = any(role.name in PAYDAY_ALLOWED_ROLES for role in getattr(ctx.author, "roles", []))
-    is_steward_supreme = any(role.name == "Steward Supreme" for role in getattr(ctx.author, "roles", []))
-    can_manually_award = is_hearth or is_steward_supreme
-    target = ctx.author
-    idx = 0
-    if parts:
-        maybe_uid = parse_user_id(parts[0])
-        if maybe_uid is not None:
-            if maybe_uid != ctx.author.id and not can_manually_award:
-                await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may adjust another player's Critmas ledger.")
-                return
-            target = ctx.guild.get_member(maybe_uid)
-            if target is None:
-                try:
-                    target = await ctx.guild.fetch_member(maybe_uid)
-                except Exception:
-                    target = None
-            if target is None:
-                await ctx.send("❌ Could not find that member.")
-                return
-            idx = 1
-
-    if len(parts) == idx:
-        if target.id != ctx.author.id and not is_hearth:
-            await ctx.send("❌ Only **The Hearth** may view another player's Critmas ledger.")
-            return
-        await ctx.send(embed=build_critmas_embed(target))
-        return
-
-    if len(parts) < idx + 3:
-        await ctx.send('❌ Usage: `!critmas pumpkin -5 "reason"` or `!critmas @user tree +5 "reason"`')
-        return
-
-    currency = parts[idx].lower()
-    if currency in ("pumpkins", "🎃"):
-        currency = "pumpkin"
-    elif currency in ("trees", "🎄"):
-        currency = "tree"
-    if currency not in ("pumpkin", "tree"):
-        await ctx.send("❌ Currency must be `pumpkin` or `tree`.")
-        return
-    try:
-        amount = int(parts[idx + 1])
-    except Exception:
-        await ctx.send("❌ Amount must be a signed whole number, such as `-5` or `+5`.")
-        return
-    reason = " ".join(parts[idx + 2:]).strip()
-    if not reason:
-        await ctx.send("❌ A reason is required.")
-        return
-    if amount == 0:
-        await ctx.send("❌ Amount cannot be 0.")
-        return
-    if not critmas_grace_open():
-        await ctx.send(
-            "❌ The Critmas spending period ended on December 7 at "
-            "11:59 PM Central. Unspent 🎃 and 🎄 have expired. "
-            "You may still use `!critmas` to view your lifetime totals."
-        )
-        return
-    if amount > 0:
-        if not can_manually_award:
-            await ctx.send("❌ Only **The Hearth** or **Steward Supreme** may manually add Critmas currency.")
-            return
-        critmas_add_currency(ctx.guild.id, target.id, currency, amount)
-        await ctx.send(f"✅ Added **{amount}** {'🎃' if currency == 'pumpkin' else '🎄'} to {target.mention}. Reason: **{reason}**")
-    else:
-        if target.id != ctx.author.id and not is_hearth:
-            await ctx.send("❌ Only **The Hearth** may spend another player's Critmas currency.")
-            return
-        spent = critmas_spend_currency(ctx.guild.id, target.id, currency, abs(amount))
-        if not spent:
-            await ctx.send(f"❌ {target.mention} does not have enough {'🎃' if currency == 'pumpkin' else '🎄'}.")
-            return
-        await ctx.send(f"✅ Spent **{abs(amount)}** {'🎃' if currency == 'pumpkin' else '🎄'} from {target.mention}. Reason: **{reason}**")
-
-
-# =========================
 # RP ACTIVITY TRACKING
 # !track
 # =========================
@@ -6332,8 +5934,6 @@ async def qrecords_cmd(
         int
     ] = {}
 
-    pending_event_tree_users = set()
-
     for i in range(
         0,
         len(rest),
@@ -6382,9 +5982,6 @@ async def qrecords_cmd(
                 )
             )
             return
-
-        if nightmare_event_active():
-            pending_event_tree_users.add(uid)
 
         try:
             lvl = int(
@@ -6587,9 +6184,6 @@ async def qrecords_cmd(
 
         reward_bits = reward_str
 
-        if nightmare_event_active():
-            reward_bits += f", {NIGHTMARE_QUEST_TREES} 🎄"
-
         if do_loot:
             reward_bits += (
                 f", {loot_txt}, "
@@ -6629,11 +6223,7 @@ async def qrecords_cmd(
         + "\n".join(
             lines
         )
-        + (
-            f"\nDM ||{DM_KEYS} 🗝️, {NIGHTMARE_QUEST_TREES} 🎄||"
-            if nightmare_event_active()
-            else f"\nDM ||{DM_KEYS} 🗝️||"
-        )
+        + f"\nDM ||{DM_KEYS} 🗝️||"
     )
 
     if len(out) > 1900:
@@ -6668,16 +6258,6 @@ async def qrecords_cmd(
             ctx.guild.id,
             player_user_id,
             key_amount
-        )
-
-    # Nightmare Before Critmas quest currency
-    if nightmare_event_active():
-        for event_user_id in pending_event_tree_users:
-            critmas_add_currency(
-                ctx.guild.id, event_user_id, "tree", NIGHTMARE_QUEST_TREES
-            )
-        critmas_add_currency(
-            ctx.guild.id, ctx.author.id, "tree", NIGHTMARE_QUEST_TREES
         )
 
     # DM keys
@@ -7359,7 +6939,6 @@ async def on_command_error(
 # =========================
 @bot.event
 async def on_ready():
-    critmas_expire_unspent_if_due()
     with db() as conn:
         with conn.cursor() as cur:
 
