@@ -5197,6 +5197,147 @@ async def knight_cmd(ctx: commands.Context, *, args: str = ""):
     )
 
 
+# Monthly record-channel leaderboards (read-only preview)
+def lb_normal(s):
+    return ' '.join(s.casefold().split())
+
+
+def lb_base(s):
+    return re.sub(r'\s+(?:(?:part|pt)\.?\s*\d+[a-z]?|\d+[a-z])\s*$', '', lb_normal(s))
+
+
+def lb_quest(message):
+    s = message.content.replace('**', '').replace('__', '')
+    m = re.search(r'^\s*Quest Name:\s*(.*?)\s*\n\s*Quest Description:\s*(.*?)\n\s*Quest Difficulty:\s*([^\n]+)', s, re.I | re.M | re.S)
+    if not m:
+        return None
+    players = {int(x) for x in re.findall(r'^\s*<@!?(\d+)>\s*[-—–]', s[m.end():], re.M)}
+    if not players:
+        return None
+    return dict(dm=message.author.id, title=lb_normal(m[1]), base=lb_base(m[1]), desc=lb_normal(m[2]), diff=lb_normal(m[3]), players=players, date=message.created_at, url=message.jump_url)
+
+
+def lb_merge_quests(records):
+    from difflib import SequenceMatcher
+    groups, review = [], []
+    for q in sorted(records, key=lambda x: x['date']):
+        candidates = [g for g in groups if g['dm']==q['dm'] and g['base']==q['base'] and (q['date']-g['date']).total_seconds() <= 1800]
+        matches = [g for g in candidates if g['diff']==q['diff'] and SequenceMatcher(None,g['desc'],q['desc']).ratio() >= .95]
+        if len(matches)==1:
+            matches[0]['players'].update(q['players'])
+        else:
+            if candidates:
+                review.append(q['url'])
+            groups.append(q.copy() | {'players':set(q['players'])})
+    return groups, review
+
+
+async def lb_run(ctx, mode, arg):
+    from collections import Counter
+    tz = ZoneInfo('America/Chicago')
+    now = datetime.now(tz)
+    try:
+        start = datetime.strptime(arg, '%m/%Y').replace(tzinfo=tz) if arg else now.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    except ValueError:
+        await ctx.send('Use MM/YYYY, e.g. `!track leaderboard 11/2026`.')
+        return
+    end = start.replace(year=start.year+(start.month==12),month=start.month%12+1)
+    guild = ctx.guild
+    warnings = []
+    output = []
+    prizes = [10,5,2,2,2]
+    medals = ['🥇','🥈','🥉','🏅','🏅']
+    members = {}
+    async def eligible(uid, excluded):
+        if uid not in members:
+            member = guild.get_member(uid)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(uid)
+                except discord.NotFound:
+                    member = None
+            members[uid] = member
+        member = members[uid]
+        return member is not None and not ({r.name.casefold() for r in member.roles} & excluded)
+    async def records(name, padding=0):
+        configured = os.getenv(name.upper().replace('-','_')+'_CHANNEL_ID')
+        channels = [c for c in guild.text_channels if (str(c.id)==configured if configured else c.name==name)]
+        if len(channels)!=1:
+            raise ValueError(f'Cannot uniquely locate #{name}; configure its channel ID.')
+        return [m async for m in channels[0].history(limit=None,after=start-timedelta(minutes=padding, microseconds=1),before=end+timedelta(minutes=padding),oldest_first=True) if not m.author.bot]
+    async def ranking(title, counts, excluded, secondary=None, limit=5, reward=True, unit='Quests'):
+        secondary = secondary or {}
+        ids = sorted(counts,key=lambda u:(-counts[u],-secondary.get(u,0),u))
+        lines = [f'__**{title} of {start:%B}**__']
+        n=0
+        for uid in ids:
+            if not await eligible(uid,excluded):
+                continue
+            detail = f'{counts[uid]:g} {unit}'
+            if unit=='Hours':
+                detail += f' - {secondary.get(uid,0)} RPs'
+            lines.append(f'{medals[n]} <@{uid}> - {detail}'+(f' - {prizes[n]} 🗝️' if reward else ''))
+            n+=1
+            if n==limit: break
+        if not n: lines.append('No eligible records.')
+        output.append('\n'.join(lines))
+    try:
+        async with ctx.typing():
+            if mode in ('leaderboard','rpleaderboard'):
+                sessions = {}
+                scanned=0
+                for m in await records('rp-records'):
+                    if 'guild ledger closed' not in m.content.casefold():
+                        if '<@' in m.content: warnings.append(m.jump_url)
+                        continue
+                    scanned+=1
+                    links = re.findall(r'(?im)^\s*(?:Start|End):\s*<?(https://(?:www\.)?discord(?:app)?\.com/channels/\d+/\d+/\d+)',m.content)
+                    key = links[0] if links else str(m.id)
+                    if not links: warnings.append(m.jump_url)
+                    group = sessions.setdefault(key,{'host':m.author.id,'players':{}})
+                    if group['host']!=m.author.id: warnings.append(m.jump_url)
+                    for line in m.content.splitlines():
+                        if not re.match(r'^\s*<@!?\d+>',line): continue
+                        p=re.match(r'^\s*<@!?(\d+)>.*?[-—–]\s*\*{0,2}(\d+(?:\.\d+)?)\s*h\b',line,re.I)
+                        if not p: warnings.append(m.jump_url); continue
+                        uid,h=int(p[1]),float(p[2])
+                        old=group['players'].get(uid)
+                        if old is not None and old!=h: warnings.append(m.jump_url)
+                        group['players'][uid]=h
+                hours, attended, hosts = Counter(),Counter(),Counter()
+                for g in sessions.values():
+                    hosts[g['host']]+=1
+                    for uid,h in g['players'].items():
+                        if h>0: hours[uid]+=h; attended[uid]+=1
+                await ranking('🎭 Top 5 RPers',hours,{'steward','stewards','rp king'},attended,unit='Hours')
+                await ranking('🎬 Top 5 RP Hosts',hosts,set(),unit='RPs Hosted')
+                output.append(f'RP records: {scanned} | Unique sessions: {len(sessions)}')
+            if mode in ('leaderboard','questleaderboard'):
+                parsed=[]
+                for m in await records('quest-records',30):
+                    q=lb_quest(m)
+                    if q: parsed.append(q)
+                    elif 'quest name' in m.content.casefold() or '<@' in m.content: warnings.append(m.jump_url)
+                groups, review=lb_merge_quests(parsed)
+                warnings.extend(review)
+                selected=[g for g in groups if start<=g['date']<end]
+                players,dms=Counter(),Counter()
+                for g in selected:
+                    dms[g['dm']]+=1
+                    players.update(g['players'])
+                await ranking('⚔️ Top 5 Quest Players',players,{'reckless adventurer'})
+                await ranking('🐉 Top DM',dms,set(),limit=1,reward=False,unit='Quests Hosted')
+                output.append(f'Quest records scanned (including boundary buffer): {len(parsed)} | Split records merged: {len(parsed)-len(groups)} | Unique quests this month: {len(selected)}')
+    except (ValueError,discord.Forbidden,discord.HTTPException) as e:
+        await ctx.send(f'Leaderboard scan failed: {e}')
+        return
+    warnings=list(dict.fromkeys(warnings))
+    output.append(f'⚠️ Records requiring review: {len(warnings)}. Preview only — no keys awarded. Role exclusions use current roles; exact ties use user ID.')
+    output.extend(warnings)
+    for chunk in split_discord_lines('', '\n\n'.join(output).splitlines()):
+        await ctx.send(chunk,allowed_mentions=discord.AllowedMentions.none())
+
+
 # =========================
 # RP ACTIVITY TRACKING
 # !track
@@ -5435,6 +5576,10 @@ async def track_cmd(
         if len(first_split) > 1
         else ""
     )
+
+    if mode in ("leaderboard", "rpleaderboard", "questleaderboard"):
+        await lb_run(ctx, mode, remainder)
+        return
 
     if mode not in (
         "rphours",
