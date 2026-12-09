@@ -5249,6 +5249,7 @@ async def lb_run(ctx, mode, arg):
     medals = ['🥇','🥈','🥉','🏅','🏅']
     members = {}
     async def eligible(uid, excluded):
+        excluded = excluded | {'steward', 'stewards'}
         if uid not in members:
             member = guild.get_member(uid)
             if member is None:
@@ -5332,8 +5333,11 @@ async def lb_run(ctx, mode, arg):
         await ctx.send(f'Leaderboard scan failed: {e}')
         return
     warnings=list(dict.fromkeys(warnings))
-    output.append(f'⚠️ Records requiring review: {len(warnings)}. Preview only — no keys awarded. Role exclusions use current roles; exact ties use user ID.')
-    output.extend(warnings)
+    if warnings:
+        print(f'Leaderboard records requiring review: {len(warnings)}', flush=True)
+        for url in warnings:
+            print(url, flush=True)
+    output.append('Preview only — no keys awarded. Role exclusions use current roles; exact ties use user ID.')
     for chunk in split_discord_lines('', '\n\n'.join(output).splitlines()):
         await ctx.send(chunk,allowed_mentions=discord.AllowedMentions.none())
 
